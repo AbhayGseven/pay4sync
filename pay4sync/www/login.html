@@ -15,6 +15,8 @@
 	.p4s-login .p4s-field input { min-height: 34px; }
 	.p4s-login .p4s-btn { width: 100%; padding: 9px 10px; font-size: 13px; }
 	.p4s-login-help { text-align: center; color: var(--p4s-muted); font-size: 12px; margin-top: 14px; }
+	.p4s-otp-note { font-size: 13px; color: var(--p4s-text-light); margin: 0 0 14px; }
+	.p4s-login #otp { letter-spacing: 6px; text-align: center; font-size: 16px; }
 	.p4s-pwd { position: relative; }
 	.p4s-pwd button { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: none;
 		background: none; color: var(--p4s-muted); font-size: 11px; cursor: pointer; }
@@ -43,7 +45,21 @@
 			</div>
 			<button type="submit" class="p4s-btn p4s-btn-primary" id="login-btn">Login</button>
 		</form>
-		<div class="p4s-login-help"><a href="/forgot-password" style="color: var(--p4s-accent)">Forgot password?</a></div>
+		<form id="otp-form" novalidate hidden>
+			<p class="p4s-otp-note" id="otp-note"></p>
+			<div class="p4s-field">
+				<label for="otp">OTP</label>
+				<input id="otp" name="otp" type="text" inputmode="numeric" autocomplete="one-time-code"
+					maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code" required>
+			</div>
+			<button type="submit" class="p4s-btn p4s-btn-primary" id="otp-btn">Verify &amp; Login</button>
+			<div class="p4s-login-help">
+				<a href="#" id="resend-otp" style="color: var(--p4s-accent)" hidden>Resend OTP</a>
+				<span id="resend-wait"></span>
+				&nbsp;·&nbsp;<a href="/login" style="color: var(--p4s-accent)">Back to login</a>
+			</div>
+		</form>
+		<div class="p4s-login-help" id="forgot-link"><a href="/forgot-password" style="color: var(--p4s-accent)">Forgot password?</a></div>
 	</div>
 </div>
 {% endblock %}
@@ -88,11 +104,79 @@
 		}
 		try {
 			const r = await P4S.busy($("login-btn"), attempt(), "Logging in…");
+			if (r.otp_required) return showOtpStep(r);
 			window.location.href = redirectTarget(r.home_page || "/payout");
 		} catch (e) {
 			P4S.showAlert(e.message);
 			$("pwd").value = "";
 			$("pwd").focus();
+		}
+	});
+
+	/* Two factor auth: the password was right and the OTP is already on its way by email. */
+	let loginId = null;
+	let timer = null;
+
+	function startResendTimer(seconds) {
+		clearInterval(timer);
+		$("resend-otp").hidden = true;
+		let left = seconds;
+		const tick = () => {
+			if (left <= 0) {
+				clearInterval(timer);
+				$("resend-wait").textContent = "";
+				$("resend-otp").hidden = false;
+				return;
+			}
+			$("resend-wait").textContent = `Resend OTP in ${left}s`;
+			left -= 1;
+		};
+		tick();
+		timer = setInterval(tick, 1000);
+	}
+
+	function showOtpStep(r) {
+		loginId = r.login_id;
+		$("pwd").value = "";
+		$("login-form").hidden = true;
+		$("forgot-link").hidden = true;
+		$("otp-form").hidden = false;
+		$("otp-note").textContent = `We have sent a 6-digit OTP to ${r.email}. Enter it below to log in.`;
+		startResendTimer(r.resend_after || 60);
+		$("otp").focus();
+	}
+
+	$("otp").addEventListener("input", () => {
+		$("otp").value = $("otp").value.replace(/\D/g, "").slice(0, 6);
+	});
+
+	$("otp-form").addEventListener("submit", async (ev) => {
+		ev.preventDefault();
+		P4S.hideAlert();
+		const otp = $("otp").value.trim();
+		if (!/^\d{6}$/.test(otp)) return P4S.showAlert("Please enter the 6-digit OTP.");
+		try {
+			const r = await P4S.busy($("otp-btn"),
+				P4S.call("pay4sync.api.auth.verify_login_otp", { login_id: loginId, otp }, "POST"), "Verifying…");
+			window.location.href = redirectTarget(r.home_page || "/payout");
+		} catch (e) {
+			P4S.showAlert(e.message);
+			$("otp").value = "";
+			$("otp").focus();
+		}
+	});
+
+	$("resend-otp").addEventListener("click", async (ev) => {
+		ev.preventDefault();
+		P4S.hideAlert();
+		try {
+			const r = await P4S.call("pay4sync.api.auth.resend_login_otp", { login_id: loginId }, "POST");
+			P4S.showAlert("A new OTP has been sent to your email.", "success");
+			startResendTimer(r.resend_after || 60);
+			$("otp").value = "";
+			$("otp").focus();
+		} catch (e) {
+			P4S.showAlert(e.message);
 		}
 	});
 })();

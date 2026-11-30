@@ -11,14 +11,18 @@ merchant passwords. On login:
     which also says which of the two the user is. On success the local Website
     User (no password) is created the first time, its local roles (Pay4sync
     Merchant / Ramasetu Manager) are synced to that answer on every login, and
-    a session is started for it.
+    a session is started for it. If pay4done says the user has two factor auth
+    on (User Login Access > RAMASETU Two Factor Auth), an OTP is emailed first
+    and the session starts only after verify_login_otp.
 
 A pay4done account can never become a pay4push System User this way: if the
 email already belongs to a System User here, only the pay4push password works.
 """
 
 import hashlib
+import hmac
 import secrets
+import time
 
 import frappe
 
@@ -101,7 +105,14 @@ def _login_merchant(email, password):
 	is_merchant, is_manager = bool(data.get("is_merchant")), bool(data.get("is_manager"))
 	if not (is_merchant or is_manager):
 		frappe.throw(INVALID, frappe.AuthenticationError)
-	_sync_local_user(email, data.get("full_name"), is_merchant, is_manager)
+	if data.get("two_factor"):
+		# Password is right, but this user must also enter the emailed OTP: no session yet.
+		return _start_otp(email, data.get("full_name"), is_merchant, is_manager)
+	return _finish_merchant_login(email, data.get("full_name"), is_merchant, is_manager)
+
+
+def _finish_merchant_login(email, full_name, is_merchant, is_manager):
+	_sync_local_user(email, full_name, is_merchant, is_manager)
 	frappe.local.login_manager.login_as(email)
 	return {"success": True, "home_page": "/manager/payouts" if is_manager else "/payout"}
 
@@ -120,6 +131,138 @@ def login(usr=None, pwd=None):
 	if email == "Administrator" or user_type == "System User":
 		return _login_team_member(email, pwd)
 	return _login_merchant(email, pwd)
+
+
+# ---------------------------------------------------------------------------
+# Two factor auth (email OTP), per user: pay4done's User Login Access >
+# "RAMASETU Two Factor Auth". After a correct password the OTP is emailed
+# straight away (pay4done sends it) and the page asks for it; the session is
+# started only when the OTP matches.
+#
+# The pending login lives in the cache under a random login_id (only its
+# SHA-256 is the key). The OTP itself is stored only as an HMAC keyed by that
+# login_id. Wrong OTPs are counted; after MAX_OTP_ATTEMPTS the pending login
+# is dropped and the user has to enter the password again.
+# ---------------------------------------------------------------------------
+
+OTP_MINUTES = 5
+MAX_OTP_ATTEMPTS = 5
+OTP_RESEND_SECONDS = 60
+MAX_OTP_RESENDS = 3
+OTP_EXPIRED = "Your OTP has expired. Please log in again."
+OTP_SEND_FAILED = "We could not send the OTP email right now. Please try again later or contact support."
+
+
+def _otp_cache_key(login_id):
+	return "p4s_otp:" + hashlib.sha256(login_id.encode()).hexdigest()
+
+
+def _otp_hash(login_id, otp):
+	return hmac.new(login_id.encode(), otp.encode(), hashlib.sha256).hexdigest()
+
+
+def _new_otp():
+	return f"{secrets.randbelow(10 ** 6):06d}"
+
+
+def _mask_email(email):
+	name, _, domain = email.partition("@")
+	return (name[:2] + "***@" + domain) if domain else email
+
+
+def _save_pending(login_id, pending):
+	"""Store until the OTP expires; never past it, even when re-saved after a wrong attempt."""
+	left = int(pending["expires_at"] - time.time())
+	if left > 0:
+		frappe.cache.set_value(_otp_cache_key(login_id), pending, expires_in_sec=left)
+
+
+def _send_otp(email, otp):
+	try:
+		status, data = client.post("login.send_login_otp", {"otp": otp, "minutes": OTP_MINUTES},
+			as_user=email, raise_on_error=False)
+	except Pay4doneTimeout:
+		frappe.throw(UNAVAILABLE)
+	if status != 200 or not (data or {}).get("success"):
+		frappe.throw(OTP_SEND_FAILED)
+
+
+def _start_otp(email, full_name, is_merchant, is_manager):
+	login_id = secrets.token_urlsafe(32)
+	otp = _new_otp()
+	_send_otp(email, otp)
+	now = time.time()
+	_save_pending(login_id, {
+		"email": email,
+		"full_name": full_name,
+		"is_merchant": is_merchant,
+		"is_manager": is_manager,
+		"otp_hash": _otp_hash(login_id, otp),
+		"attempts": 0,
+		"resends": 0,
+		"sent_at": now,
+		"expires_at": now + OTP_MINUTES * 60,
+	})
+	return {
+		"success": True,
+		"otp_required": True,
+		"login_id": login_id,
+		"email": _mask_email(email),
+		"resend_after": OTP_RESEND_SECONDS,
+	}
+
+
+def _pending_login(login_id):
+	pending = frappe.cache.get_value(_otp_cache_key(login_id)) if login_id else None
+	if not pending or pending.get("expires_at", 0) <= time.time():
+		frappe.throw(OTP_EXPIRED, frappe.AuthenticationError)
+	return pending
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+def verify_login_otp(login_id=None, otp=None):
+	if _too_many_attempts():
+		frappe.throw("Too many login attempts. Please try again after a few minutes.", frappe.AuthenticationError)
+	pending = _pending_login(login_id)
+	otp = (otp or "").strip()
+	if not hmac.compare_digest(_otp_hash(login_id, otp), pending["otp_hash"]):
+		pending["attempts"] += 1
+		if pending["attempts"] >= MAX_OTP_ATTEMPTS:
+			frappe.cache.delete_value(_otp_cache_key(login_id))
+			frappe.throw("Too many wrong OTPs. Please log in again.", frappe.AuthenticationError)
+		_save_pending(login_id, pending)
+		left = MAX_OTP_ATTEMPTS - pending["attempts"]
+		frappe.throw(f"Incorrect OTP. {left} attempt{'s' if left > 1 else ''} left.", frappe.AuthenticationError)
+
+	frappe.cache.delete_value(_otp_cache_key(login_id))  # single use
+	local = frappe.db.get_value("User", pending["email"], ["enabled"], as_dict=True)
+	if local and not local.enabled:
+		frappe.throw(INVALID, frappe.AuthenticationError)
+	return _finish_merchant_login(pending["email"], pending["full_name"],
+		pending["is_merchant"], pending["is_manager"])
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+def resend_login_otp(login_id=None):
+	pending = _pending_login(login_id)
+	wait = int(pending["sent_at"] + OTP_RESEND_SECONDS - time.time())
+	if wait > 0:
+		frappe.throw(f"Please wait {wait} seconds before asking for a new OTP.")
+	if pending["resends"] >= MAX_OTP_RESENDS:
+		frappe.throw("Too many OTP requests. Please log in again.")
+
+	otp = _new_otp()
+	_send_otp(pending["email"], otp)
+	now = time.time()
+	pending.update({
+		"otp_hash": _otp_hash(login_id, otp),  # the old OTP stops working
+		"attempts": 0,
+		"resends": pending["resends"] + 1,
+		"sent_at": now,
+		"expires_at": now + OTP_MINUTES * 60,
+	})
+	_save_pending(login_id, pending)
+	return {"success": True, "resend_after": OTP_RESEND_SECONDS}
 
 
 # ---------------------------------------------------------------------------
