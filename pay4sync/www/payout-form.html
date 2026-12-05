@@ -40,7 +40,14 @@
 			<label for="amount">Amount<span class="req">*</span></label>
 			<input id="amount" name="amount" type="number" min="0" step="0.01" inputmode="decimal">
 		</div>
-		<div></div>
+		<div class="p4s-field">
+			<label for="beneficiary_pin_code">Beneficiary Pin Code</label>
+			<input id="beneficiary_pin_code" name="beneficiary_pin_code" maxlength="6" inputmode="numeric">
+		</div>
+		<div class="p4s-field full">
+			<label for="beneficiary_address">Beneficiary Address</label>
+			<input id="beneficiary_address" name="beneficiary_address" maxlength="140">
+		</div>
 
 		<div class="p4s-field full p4s-hidden view-only">
 			<label for="status">Status</label>
@@ -78,7 +85,7 @@
 	const $ = (id) => document.getElementById(id);
 	const form = $("payout-form");
 	const INPUTS = ["beneficiary_name", "beneficiary_account_type", "beneficiary_account_number", "payment_type",
-		"beneficiary_ifsc_code", "cust_ref_number", "amount"];
+		"beneficiary_ifsc_code", "cust_ref_number", "amount", "beneficiary_pin_code", "beneficiary_address"];
 
 	function isUpi() { return $("payment_type").value === "UPI"; }
 	function toggleUpi() {

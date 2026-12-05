@@ -12,7 +12,7 @@ from pay4sync.utils.permissions import require_merchant
 PAYOUT_FIELDS = [
 	"payment_type", "beneficiary_name", "beneficiary_account_number", "beneficiary_account_type",
 	"amount", "beneficiary_ifsc_code", "beneficiary_bank_name", "beneficiary_email",
-	"beneficiary_phone", "cust_ref_number", "remarks",
+	"beneficiary_phone", "beneficiary_address", "beneficiary_pin_code", "cust_ref_number", "remarks",
 ]
 UNCONFIRMED = ("We could not confirm whether this payout was created. "
 	"Please check My Payouts before trying again.")
