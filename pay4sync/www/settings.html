@@ -38,22 +38,19 @@
 		<input id="webhook_secret" readonly tabindex="-1">
 	</div>
 
+	<!-- The merchant makes their own key pair and pastes only the PUBLIC key. -->
 	<div class="p4s-field">
-		<div class="p4s-field-head">
-			<label for="encryption_keys">Encryption Keys</label>
-			<button type="button" class="p4s-btn p4s-btn-sm" data-regenerate="encryption_keys">Generate Encryption Keys</button>
-		</div>
-		<input id="encryption_keys" readonly tabindex="-1">
+		<label for="merchant_public_key">Merchant Public Key</label>
+		<textarea class="p4s-key-text" id="merchant_public_key" name="merchant_public_key" spellcheck="false"
+			placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"></textarea>
+		<p class="p4s-muted p4s-help">Make your own key pair on your server and paste only the
+			<strong>public</strong> key here. Keep the private key on your server and never share it.
+			<span id="encryption_status"></span><br>
+			<code>openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out private_key.pem</code><br>
+			<code>openssl pkey -in private_key.pem -pubout -out public_key.pem</code></p>
 	</div>
 
-	<!-- Public keys are not secret: shown read-only with Copy. -->
-	<div class="p4s-field">
-		<div class="p4s-field-head">
-			<label for="merchant_public_key">Merchant Public Key</label>
-			<button type="button" class="p4s-btn p4s-btn-sm" data-copy="merchant_public_key">Copy</button>
-		</div>
-		<textarea class="p4s-key-text" id="merchant_public_key" readonly placeholder="Not generated yet"></textarea>
-	</div>
+	<!-- The server public key is not secret: shown read-only with Copy. -->
 	<div class="p4s-field">
 		<div class="p4s-field-head">
 			<label for="server_public_key">Server Public Key</label>
@@ -84,23 +81,6 @@
 	</div>
 </div>
 
-<!-- New encryption keys: the private key is shown ONCE (never stored), with the server public key. -->
-<div class="p4s-modal-backdrop" id="keys-modal" hidden>
-	<div class="p4s-modal p4s-modal-wide" role="dialog" aria-modal="true" aria-labelledby="keys-modal-title">
-		<h2 id="keys-modal-title">New Encryption Keys</h2>
-		<p class="p4s-modal-warn">Save your <strong>Private Key</strong> on your server now. It is not stored
-			and will <strong>not be shown again</strong>. Never share it. If you lose it, generate new keys.</p>
-		<p class="p4s-key-label">Your Private Key</p>
-		<textarea class="p4s-key-text" id="key-private" readonly></textarea>
-		<div class="p4s-key-actions"><button type="button" class="p4s-btn p4s-btn-sm" data-copy="key-private">Copy</button></div>
-		<p class="p4s-key-label">Server Public Key <span class="p4s-muted">(also needed on your server)</span></p>
-		<textarea class="p4s-key-text" id="key-server" readonly></textarea>
-		<div class="p4s-key-actions"><button type="button" class="p4s-btn p4s-btn-sm" data-copy="key-server">Copy</button></div>
-		<div class="p4s-form-actions">
-			<button type="button" class="p4s-btn p4s-btn-primary" id="keys-done">Done</button>
-		</div>
-	</div>
-</div>
 {% endblock %}
 
 {% block p4s_script %}
@@ -108,12 +88,11 @@
 (function () {
 	const $ = (id) => document.getElementById(id);
 	const form = $("settings-form");
-	const TEXT = ["webhook", "api_token", "ip_address"];
+	const TEXT = ["webhook", "api_token", "ip_address", "merchant_public_key"];
 	const CHECKS = ["enable_webhook", "enable_api", "enable_ip_address"];
 	const SECRETS = {
 		api_token: { label: "API Token", button: "Token" },
 		webhook_secret: { label: "Webhook Secret", button: "Webhook Secret" },
-		encryption_keys: { label: "Encryption Keys", button: "Encryption Keys" },
 	};
 
 	/* API Token: shown as it is. API Token 2 (its hash) and Webhook Secret: only whether they are set. */
@@ -121,11 +100,10 @@
 		$("api_token").value = s.api_token || "";
 		$("api_token_2").value = s.api_token_hash_set ? "••••••••••••••••" : "Not generated yet";
 		$("webhook_secret").value = s.webhook_secret_set ? "••••••••••••••••" : "Not generated yet";
-		$("encryption_keys").value = s.encryption_keys_set
-			? "Generated - encrypted requests work. Plain requests: " +
-				(Number(s.enable_encryption) ? "blocked" : "still allowed")
-			: "Not generated yet";
-		$("merchant_public_key").value = s.merchant_public_key || "";
+		$("encryption_status").textContent = s.encryption_keys_set
+			? "Encrypted requests work. Plain requests: " +
+				(Number(s.enable_encryption) ? "blocked." : "still allowed.")
+			: "";
 		$("server_public_key").value = s.server_public_key || "";
 		Object.keys(SECRETS).forEach((f) => {
 			// API Token 2 is "set" when its hash exists; a working token (either one) means confirm first.
@@ -177,15 +155,7 @@
 	});
 	$("secret-done").addEventListener("click", closeOnce);
 
-	/* ---- encryption keys popup: private key once + server public key ---- */
-	function showKeysOnce(privateKey, serverKey) {
-		$("key-private").value = privateKey;
-		$("key-server").value = serverKey;
-		document.querySelectorAll("[data-copy]").forEach((b) => { b.textContent = "Copy"; });
-		$("keys-modal").hidden = false;
-		$("key-private").focus();
-		$("key-private").select();
-	}
+	/* ---- Copy buttons (Server Public Key) ---- */
 	document.querySelectorAll("[data-copy]").forEach((b) => {
 		b.addEventListener("click", async () => {
 			const box = $(b.dataset.copy);
@@ -199,21 +169,12 @@
 			}
 		});
 	});
-	$("keys-done").addEventListener("click", () => {
-		$("key-private").value = "";   // forget it: it is never shown again
-		$("key-server").value = "";
-		$("keys-modal").hidden = true;
-	});
-
 	document.querySelectorAll("[data-regenerate]").forEach((btn) => {
 		btn.addEventListener("click", async () => {
 			const field = btn.dataset.regenerate;
 			const label = SECRETS[field].label;
-			const question = field === "encryption_keys"
-				? "Generate new Encryption Keys? Your current private key will stop working immediately, " +
-					"and you will need to put the new private key on your server."
-				: `Generate a new ${label}? The current ${label} will stop ` +
-					"working immediately, and you will need to update it on your server.";
+			const question = `Generate a new ${label}? The current ${label} will stop ` +
+				"working immediately, and you will need to update it on your server.";
 			if (btn.dataset.isSet && !window.confirm(question)) {
 				return;
 			}
@@ -222,8 +183,7 @@
 				const r = await P4S.busy(btn,
 					P4S.call("pay4sync.api.settings.regenerate", { field }, "POST"), "Generating…");
 				fillSecrets(r.data);
-				if (field === "encryption_keys") showKeysOnce(r.value, r.server_public_key);
-				else showOnce(field, r.value);
+				showOnce(field, r.value);
 			} catch (e) {
 				P4S.showAlert(e.message);
 			}
